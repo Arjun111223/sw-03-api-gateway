@@ -1,0 +1,90 @@
+
+============================================================================
+1. ROUTING AND AUTHENTICATION
+============================================================================
+  public health check        -> 200  upstream=orders-2
+  no token                   -> 401  invalid or expired token
+  valid token + scope        -> 200  upstream=orders-2
+  valid token, wrong scope   -> 403  scope 'billing:read' required
+  expired token              -> 401  invalid or expired token
+  tampered token             -> 401  invalid or expired token
+  unknown path               -> 404  no route
+  wrong method               -> 404  no route
+
+============================================================================
+2. PER-CLIENT RATE LIMITING (bucket: 10 capacity, 5/sec refill)
+============================================================================
+  16 rapid requests -> Counter({200: 10, 429: 6})
+  retry_after hint: 0.122s
+  a different client is unaffected: 200
+  after 0.9s of refill: 200
+
+============================================================================
+3. UPSTREAM OUTAGE -> CIRCUIT BREAKER OPENS
+============================================================================
+  status/breaker-state progression:
+   502:clos  502:clos  502:clos  502:clos  502:clos  502:clos  502:clos  502:open  503:open  503:open  503:open  503:open  503:open  503:open  503:open  503:open
+  breaker opened after request #7
+  requests rejected without touching the upstream: 8
+  upstream calls avoided -> billing-1 saw only 13 total calls
+
+============================================================================
+4. RECOVERY -> HALF-OPEN -> CLOSED
+============================================================================
+   200:half  200:half  200:clos  200:clos  200:clos  200:clos  200:clos  200:clos
+  final breaker state: closed
+  transitions: [(1300015.66, 'open'), (1300016.11, 'half_open'), (1300016.14, 'closed')]
+
+============================================================================
+5. LOAD BALANCING - power of two choices vs round robin
+============================================================================
+  backends: orders-1 4ms, orders-2 6ms, orders-3 12ms base latency
+  300 requests, 16 concurrent
+
+  round robin            {'orders-1': 100, 'orders-2': 100, 'orders-3': 100}
+                         mean  26.16 ms  p95  77.48 ms  p99  83.92 ms  wall 0.57s
+  power of two choices   {'orders-1': 140, 'orders-2': 104, 'orders-3': 56}
+                         mean  16.58 ms  p95  36.78 ms  p99  42.62 ms  wall 0.36s
+
+  p2c shifts load onto the fast backends: mean +36.6%, p99 +49.2%, wall +37.4%
+
+============================================================================
+6. BULKHEAD - bounded concurrency sheds load instead of collapsing
+============================================================================
+  40 concurrent requests, bulkhead limit 4
+  responses: {200: 4, 503: 36}
+  peak in-flight reached: 4 (never exceeds the limit: True)
+  shed by the bulkhead: 10
+  the requests that were admitted still completed in 112 ms mean - load shedding protects the ones you accept
+
+============================================================================
+7. OBSERVABILITY
+============================================================================
+  distributed trace of one request:
+    route            +  0.05 ms
+    auth             +  0.22 ms
+    ratelimit        +  0.24 ms
+    breaker          +  0.24 ms
+    upstream         +  7.92 ms
+    total             7.97 ms (upstream=orders-2, attempts=1)
+
+  Prometheus exposition:
+    gateway_requests_total{route="/api/billing*",status="200"} 8
+    gateway_requests_total{route="/api/billing*",status="403"} 1
+    gateway_requests_total{route="/api/billing*",status="502"} 8
+    gateway_requests_total{route="/api/billing*",status="503"} 8
+    gateway_requests_total{route="/api/orders*",status="200"} 14
+    gateway_requests_total{route="/api/orders*",status="401"} 3
+    gateway_requests_total{route="/api/orders*",status="429"} 7
+    gateway_requests_total{route="/api/reports*",status="200"} 4
+    gateway_requests_total{route="/api/reports*",status="503"} 36
+    gateway_requests_total{route="/health",status="200"} 1
+    gateway_request_duration_count 92
+    gateway_request_duration_p50 0.24ms
+    gateway_request_duration_p95 49.48ms
+    gateway_request_duration_p99 142.39ms
+
+  access log sample (structured, trace-correlated):
+    {'trace_id': '9799168e682e414a', 'method': 'GET', 'path': '/api/reports/1', 'client': 'load2', 'status': 200, 'upstream': 'slow-1', 'service': 'reports', 'latency_ms': 112.68, 'attempts': 1}
+    {'trace_id': '04a8bb0208b74cf1', 'method': 'GET', 'path': '/api/reports/1', 'client': 'load3', 'status': 200, 'upstream': 'slow-2', 'service': 'reports', 'latency_ms': 142.39, 'attempts': 1}
+    {'trace_id': '9a0fef309a284710', 'method': 'GET', 'path': '/api/orders/7', 'client': 'trace-client', 'status': 200, 'upstream': 'orders-2', 'service': 'orders', 'latency_ms': 7.97, 'attempts': 1}
